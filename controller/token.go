@@ -289,6 +289,13 @@ func GetTokenUsage(c *gin.Context) {
 		}
 	}
 
+	if c.Query("include") == "lm_router" && c.GetInt("token_id") == token.Id && c.GetInt("id") == token.UserId {
+		c.Header("Cache-Control", "private, no-store")
+		if usage := model.PersonalLMUsage(c.Request.Context(), token, c.Query("details") == "models"); usage != nil {
+			data["lm_router"] = usage
+		}
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"code":    true,
 		"message": "ok",

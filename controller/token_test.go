@@ -1015,3 +1015,150 @@ func verifyAPITokenAudit(t *testing.T) {
 		assert.EqualValues(t, 1, count)
 	})
 }
+
+func TestLMUsage(t *testing.T) {
+	for _, engine := range []struct {
+		name, env string
+		typ       common.DatabaseType
+	}{
+		{"sqlite", "", common.DatabaseTypeSQLite}, {"mysql", "LM_TEST_MYSQL_DSN", common.DatabaseTypeMySQL}, {"postgres", "LM_TEST_POSTGRES_DSN", common.DatabaseTypePostgreSQL},
+	} {
+		t.Run(engine.name, func(t *testing.T) {
+			dsn := os.Getenv(engine.env)
+			if engine.env != "" && dsn == "" {
+				t.Skip("no disposable database configured")
+			}
+			mainDB, logs, mainTyp, logTyp := model.DB, model.LOG_DB, common.MainDatabaseType(), common.LogDatabaseType()
+			redis, master := common.RedisEnabled, common.IsMasterNode
+			t.Cleanup(func() {
+				model.DB, model.LOG_DB = mainDB, logs
+				common.SetDatabaseTypes(mainTyp, logTyp)
+				common.RedisEnabled, common.IsMasterNode = redis, master
+			})
+			common.RedisEnabled, common.IsMasterNode = false, false
+			t.Setenv("LOG_SQL_DSN", "")
+			dir := t.TempDir()
+			t.Setenv("LM_USAGE_DIR", dir)
+			t.Setenv("LM_SUBSCRIPTION_GROUP_PLANS", "default=1,vip=2")
+			db, _ := newAuditTestDatabase(t, engine.name, dsn)
+			model.DB = db
+			common.SetDatabaseTypes(engine.typ, engine.typ)
+			require.NoError(t, model.InitLogDB())
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.UserSubscription{}, &model.Log{}))
+			owner := &model.User{Username: "lm-owner", Group: "default", Status: common.UserStatusEnabled, Role: common.RoleCommonUser, AffCode: "lmtest"}
+			require.NoError(t, db.Create(owner).Error)
+			primary := seedToken(t, db, owner.Id, "one", "lmprimary")
+			vip := seedToken(t, db, owner.Id, "two", "lmvip")
+			now := time.Now().Unix()
+			var dbVersion string
+			versionQuery := "SELECT VERSION()"
+			if engine.name == "sqlite" {
+				versionQuery = "SELECT sqlite_version()"
+			}
+			require.NoError(t, db.Raw(versionQuery).Scan(&dbVersion).Error)
+			t.Log(dbVersion)
+			writeReceipt := func(s *model.UserSubscription, group string, tokenID int, sync int64) {
+				body, err := common.Marshal(gin.H{"user_id": owner.Id, "plan_id": s.PlanId, "group": group, "limits": gin.H{strconv.Itoa(tokenID): 2000}, "window": gin.H{"start": s.LastResetTime, "end": s.NextResetTime, "synced_at": sync}})
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(fmt.Sprintf("%s/lm-usage-%d.json", dir, s.Id), body, 0600))
+			}
+			for _, token := range []*model.Token{primary, vip} {
+				group, plan, used := "", 1, 0
+				if token == vip {
+					group, plan, used = "vip", 2, 1004
+				}
+				require.NoError(t, db.Model(token).Updates(map[string]any{"group": group, "used_quota": used, "remain_quota": 2000 - used, "unlimited_quota": false, "allow_user_quota_query": false}).Error)
+				s := &model.UserSubscription{UserId: owner.Id, PlanId: plan, Status: "active", EndTime: now + 99999, LastResetTime: now - int64(plan*4000), NextResetTime: now + int64(plan*3600)}
+				require.NoError(t, db.Create(s).Error)
+				if group == "" {
+					group = "default"
+				}
+				writeReceipt(s, group, token.Id, now)
+			}
+			var sub model.UserSubscription
+			require.NoError(t, db.Where("plan_id = ?", 2).First(&sub).Error)
+			item := model.Log{Type: model.LogTypeConsume, TokenId: vip.Id, UserId: owner.Id + 14, Group: "old", Quota: 1, ModelName: "alpha", CreatedAt: sub.LastResetTime, Other: fmt.Sprintf(`{"subscription_id":%d,"billing_source":"subscription"}`, sub.Id)}
+			batch := make([]model.Log, 1001)
+			for i := range batch {
+				batch[i] = item
+			}
+			extra := item
+			extra.ModelName = "beta"
+			extra.Quota = 3
+			batch = append(batch, extra)
+			extra = item
+			extra.TokenId = primary.Id
+			batch = append(batch, extra)
+			extra = item
+			extra.CreatedAt--
+			batch = append(batch, extra)
+			extra = item
+			extra.Quota = 0
+			extra.ModelName = "codex_websearch"
+			batch = append(batch, extra)
+			extra = item
+			extra.Other = `{"subscription_id":1,"billing_source":"subscription"}`
+			batch = append(batch, extra)
+			extra = item
+			extra.Type = model.LogTypeError
+			batch = append(batch, extra)
+			require.NoError(t, db.CreateInBatches(&batch, 40).Error)
+			router := gin.New()
+			router.GET("/api/usage/token/", middleware.TokenAuthReadOnly(), GetTokenUsage)
+			get := func(key, query string) map[string]json.RawMessage {
+				r := httptest.NewRequest(http.MethodGet, "/api/usage/token/"+query, nil)
+				r.Header.Set("Authorization", "Bearer sk-"+key)
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, r)
+				require.Equal(t, 200, w.Code)
+				if strings.HasPrefix(query, "?include=lm_router") {
+					assert.Equal(t, "private, no-store", w.Header().Get("Cache-Control"))
+				}
+				var response struct {
+					Data map[string]json.RawMessage `json:"data"`
+				}
+				require.NoError(t, common.Unmarshal(w.Body.Bytes(), &response))
+				return response.Data
+			}
+			const simple = "?include=lm_router"
+			const detailed = simple + "&details=models"
+			assert.NotContains(t, get(vip.Key, ""), "lm_router")
+			assert.NotContains(t, get(vip.Key, "?details=models"), "lm_router")
+			first := string(get(primary.Key, detailed)["lm_router"])
+			assert.Contains(t, first, fmt.Sprintf(`"end":%d`, now+3600))
+			assert.Contains(t, first, `"models":[]`)
+			t.Setenv("LM_SUBSCRIPTION_GROUP_PLANS", "default=1")
+			assert.NotContains(t, get(vip.Key, detailed), "lm_router")
+			t.Setenv("LM_SUBSCRIPTION_GROUP_PLANS", "default=1,vip=2")
+			summary := get(vip.Key, simple)
+			assert.NotContains(t, summary, "user_quota")
+			assert.NotContains(t, string(summary["lm_router"]), "models")
+			assert.JSONEq(t, fmt.Sprintf(`{"schema_version":1,"window":{"start":%d,"end":%d,"synced_at":%d},"quota":{"base_limit":2000,"adjustment":0,"forecast_available":true,"details_available":true},"models":[{"id":"alpha","used":1001,"requests":1001},{"id":"beta","used":3,"requests":1}]}`, sub.LastResetTime, sub.NextResetTime, now), string(get(vip.Key, detailed)["lm_router"]))
+			require.NoError(t, db.Model(vip).Update("remain_quota", 1096).Error)
+			credit := get(vip.Key, detailed)
+			assert.JSONEq(t, "1096", string(credit["total_available"]))
+			assert.Contains(t, string(credit["lm_router"]), `"adjustment":100`)
+			assert.NotContains(t, string(credit["lm_router"]), "models")
+			require.NoError(t, db.Model(vip).Updates(map[string]any{"used_quota": 0, "remain_quota": 2000}).Error)
+			reset := string(get(vip.Key, detailed)["lm_router"])
+			assert.Contains(t, reset, `"forecast_available":false`)
+			assert.Contains(t, reset, `"details_available":false`)
+			assert.NotContains(t, reset, "models")
+			writeReceipt(&sub, "vip", vip.Id, now-3000)
+			assert.NotContains(t, get(vip.Key, simple), "lm_router")
+			writeReceipt(&sub, "default", vip.Id, now)
+			assert.NotContains(t, get(vip.Key, simple), "lm_router")
+			writeReceipt(&sub, "vip", primary.Id, now)
+			assert.NotContains(t, get(vip.Key, simple), "lm_router")
+			writeReceipt(&sub, "vip", vip.Id, now)
+			require.NoError(t, db.Model(&sub).Update("next_reset_time", sub.NextResetTime+150).Error)
+			assert.NotContains(t, get(vip.Key, simple), "lm_router")
+			writeReceipt(&sub, "vip", vip.Id, now)
+			assert.Contains(t, get(vip.Key, simple), "lm_router")
+			require.NoError(t, db.Model(vip).Update("status", common.TokenStatusExhausted).Error)
+			assert.Contains(t, get(vip.Key, simple), "lm_router")
+			require.NoError(t, db.Model(vip).Update("expired_time", now-1).Error)
+			assert.NotContains(t, get(vip.Key, simple), "lm_router")
+		})
+	}
+}
