@@ -392,6 +392,14 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 	}
 
 	pref := common.NormalizeBillingPreference(relayInfo.UserSetting.BillingPreference)
+	group := strings.TrimSpace(relayInfo.UsingGroup)
+	if group == "" {
+		group = strings.TrimSpace(relayInfo.TokenGroup)
+	}
+	planID, groupMapped, mapErr := model.SubscriptionPlanIDForGroup(group)
+	if mapErr != nil {
+		return nil, types.NewError(mapErr, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
+	}
 
 	// 钱包路径需要先检查用户额度
 	tryWallet := func() (*BillingSession, *types.NewAPIError) {
@@ -436,6 +444,7 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 				requestId: relayInfo.RequestId,
 				userId:    relayInfo.UserId,
 				modelName: relayInfo.GetBillingModelName(),
+				planId:    planID,
 				amount:    subConsume,
 			},
 		}
@@ -445,6 +454,12 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 			return nil, apiErr
 		}
 		return session, nil
+	}
+
+	if groupMapped {
+		// A configured group-to-plan binding is authoritative: never spend another
+		// subscription or fall back to the wallet when that subscription is absent or exhausted.
+		return trySubscription()
 	}
 
 	switch pref {

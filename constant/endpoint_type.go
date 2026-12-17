@@ -6,6 +6,8 @@ import "github.com/QuantumNous/new-api/relaykit/types"
 // code compiling unchanged.
 type EndpointType = types.EndpointType
 
+const LMIndexPath = "/v1/alpha/search/index"
+
 const (
 	EndpointTypeOpenAI                = types.EndpointTypeOpenAI
 	EndpointTypeOpenAIResponse        = types.EndpointTypeOpenAIResponse

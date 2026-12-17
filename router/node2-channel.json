@@ -1,0 +1,9 @@
+{
+  "name": "Codex 2",
+  "type": 57,
+  "group": "vip",
+  "base_url": "",
+  "models": "gpt-6-luna,gpt-6.2-sol,gpt-6.3-astra",
+  "setting": "{\"proxy\":\"http://172.26.3.113:3128\",\"responses_websocket_enabled\":false}",
+  "param_override": "{\"operations\":[{\"mode\":\"sync_fields\",\"from\":\"body:prompt_cache_key\",\"to\":\"header:Session-Id\",\"conditions\":[{\"path\":\"prompt_cache_key\",\"mode\":\"regex\",\"value\":\"^ses_[A-Za-z0-9]{26}$\"}]}]}"
+}

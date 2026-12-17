@@ -575,7 +575,16 @@ func TokenAuth() func(c *gin.Context) {
 			parts = strings.Split(key, "-")
 			key = parts[0]
 		}
-		token, err := model.ValidateUserToken(key)
+		validate := model.ValidateUserToken
+		if c.FullPath() == constant.LMIndexPath && c.Request.Method == http.MethodPost {
+			// No client-selected channel: ordinary distribution must check the token allowlist.
+			if len(parts) != 1 {
+				abortWithOpenAiMessage(c, http.StatusUnauthorized, common.TranslateMessage(c, i18n.MsgTokenInvalid))
+				return
+			}
+			validate = model.ValidateIndexToken
+		}
+		token, err := validate(key)
 		if token != nil {
 			id := c.GetInt("id")
 			if id == 0 {

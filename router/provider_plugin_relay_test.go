@@ -2,6 +2,7 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -2302,4 +2303,134 @@ export function ingress(ctx, req) {
 	var task model.Midjourney
 	require.NoError(t, model.DB.Order("id DESC").First(&task).Error)
 	assert.Equal(t, "mail [email] a cat", task.Prompt)
+}
+
+func TestLMIndexDisabled(t *testing.T) {
+	t.Setenv("LM_CODEX_INDEX_ROUTE", "")
+	h := newRelayHarness(t)
+	assert.Equal(t, http.StatusNotFound, h.post(t, "/v1/alpha/search/index", `{}`).status)
+	assert.Empty(t, h.upstream.captured())
+}
+
+func TestLMIndexSearch(t *testing.T) {
+	t.Setenv("LM_CODEX_INDEX_ROUTE", relayTestModel)
+	h := newRelayHarness(t)
+	channel := h.install(t, h.newChannel(constant.ChannelTypeCodex, `{"access_token":"fixture","account_id":"fixture"}`))
+	const path = "/v1/alpha/search/index"
+	const input = `{"commands":{"search_query":[{"q":"news","recency":7,"domains":["example.org"]}],"response_length":"medium"}}`
+	const reply = `{"results":[{"title":"news","url":"https://example.org/"}]}`
+	h.upstream.respond = func(w http.ResponseWriter, _ int, request capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, reply)
+	}
+	token := model.DB.Model(&model.Token{}).Where("id = ?", h.tokenID)
+	require.NoError(t, token.Updates(map[string]any{"model_limits_enabled": true, "model_limits": relayTestModel}).Error)
+	require.Equal(t, 400, h.post(t, path, `{"model":"x","input":"generate"}`).status)
+	require.Equal(t, 400, h.post(t, path, `{"commands":{"search_query":[{"q":"x"}],"response_length":"bad"}}`).status)
+	require.Empty(t, h.upstream.captured())
+	for _, length := range []string{"short", "medium", "long"} {
+		if length == "medium" {
+			require.NoError(t, token.Update("remain_quota", 0).Error)
+		}
+		if length == "long" {
+			status := common.TokenStatusExhausted
+			require.NoError(t, token.Updates(map[string]any{"status": status, "remain_quota": 0}).Error)
+			require.Equal(t, 401, h.post(t, "/v1/responses", `{"model":"`+relayTestModel+`","input":"x"}`).status)
+			require.Equal(t, 401, h.post(t, "/v1/alpha/search", input).status)
+		}
+		payload := strings.Replace(input, "medium", length, 1)
+		outcome := h.post(t, path, payload)
+		require.Equal(t, 200, outcome.status, outcome.body)
+		assert.JSONEq(t, reply, outcome.body)
+		assert.Zero(t, outcome.quota)
+		assert.Equal(t, "codex_websearch", outcome.log.ModelName)
+		assert.Zero(t, outcome.log.Quota)
+		requests := h.upstream.captured()
+		require.Len(t, requests, 1)
+		assert.Equal(t, "/backend-api/codex/alpha/search", requests[0].URL)
+		assert.Equal(t, "codex_websearch", gjson.Get(requests[0].Body, "model").String())
+		assert.JSONEq(t, gjson.Get(payload, "commands").Raw, gjson.Get(requests[0].Body, "commands").Raw)
+		assert.NotEmpty(t, gjson.Get(requests[0].Body, "id").String())
+		h.upstream.reset()
+	}
+	var user model.User
+	require.NoError(t, model.DB.First(&user, h.userID).Error)
+	assert.Zero(t, user.UsedQuota)
+	assert.Equal(t, 100_000_000, user.Quota)
+	var stored model.Channel
+	require.NoError(t, model.DB.First(&stored, channel.Id).Error)
+	assert.Zero(t, stored.UsedQuota)
+	var n int64
+	require.NoError(t, model.DB.Model(&model.SubscriptionPreConsumeRecord{}).Count(&n).Error)
+	assert.Zero(t, n)
+	require.NoError(t, token.Update("model_limits", "other").Error)
+	assert.Equal(t, 403, h.post(t, path, input).status)
+	require.NoError(t, token.Updates(map[string]any{"model_limits": relayTestModel, "expired_time": 1}).Error)
+	assert.Equal(t, 401, h.post(t, path, input).status)
+	require.NoError(t, token.Updates(map[string]any{"expired_time": -1, "status": common.TokenStatusDisabled}).Error)
+	assert.Equal(t, 401, h.post(t, path, input).status)
+	assert.Empty(t, h.upstream.captured())
+
+	// The existing paid endpoint remains paid, including for the exact same user and channel.
+	require.NoError(t, token.Updates(map[string]any{"status": common.TokenStatusEnabled, "remain_quota": 100_000_000}).Error)
+	paid := h.post(t, "/v1/alpha/search", `{"model":"`+relayTestModel+`",`+input[1:])
+	require.Equal(t, http.StatusOK, paid.status, paid.body)
+	assert.Positive(t, paid.quota)
+}
+
+func TestLMIndexSingleAttemptAndCancellation(t *testing.T) {
+	t.Setenv("LM_CODEX_INDEX_ROUTE", relayTestModel)
+	previous := common.RetryTimes
+	common.RetryTimes = 2
+	t.Cleanup(func() { common.RetryTimes = previous })
+	h := newRelayHarness(t)
+	const path = "/v1/alpha/search/index"
+	const input = `{"commands":{"search_query":[{"q":"news"}],"response_length":"short"}}`
+	ch := h.newChannel(constant.ChannelTypeCodex, `{"access_token":"fixture","account_id":"fixture"}`)
+	h.install(t, ch)
+	h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"message":"retry later"}}`)
+	}
+	response := h.post(t, path, input)
+	assert.Equal(t, 429, response.status)
+	assert.Zero(t, response.quota)
+	assert.Len(t, h.upstream.captured(), 1)
+
+	started, cancelled := make(chan struct{}), make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		close(started)
+		select {
+		case <-r.Context().Done():
+			close(cancelled)
+		case <-time.After(4 * time.Second):
+		}
+	}))
+	defer upstream.Close()
+	ch.BaseURL = &upstream.URL
+	h.install(t, ch)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.gateway.URL+path, strings.NewReader(input))
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+relayTestToken)
+	req.Header.Set("Content-Type", "application/json")
+	go func() {
+		if res, err := http.DefaultClient.Do(req); err == nil {
+			res.Body.Close()
+		}
+	}()
+	select {
+	case <-started:
+		cancel()
+	case <-ctx.Done():
+		t.Fatal("index request not received")
+	}
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("index request not cancelled")
+	}
+	h.waitIdle(t)
 }

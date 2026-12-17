@@ -1,6 +1,7 @@
 package router
 
 import (
+	"os"
 	"strings"
 
 	"github.com/QuantumNous/new-api/constant"
@@ -78,6 +79,11 @@ func SetRelayRouter(router *gin.Engine) {
 		relayV1Router.GET("/responses", controller.ResponsesWebSocket)
 	}
 	relayV1Router.Use(middleware.ModelRequestRateLimit())
+	if route := strings.TrimSpace(os.Getenv("LM_CODEX_INDEX_ROUTE")); route != "" {
+		relayV1Router.POST(strings.TrimPrefix(constant.LMIndexPath, "/v1"), middleware.IndexQuery(route), middleware.Distribute(), func(c *gin.Context) {
+			controller.Relay(c, types.RelayFormatOpenAIAlphaSearch)
+		})
+	}
 	{
 		// WebSocket 路由（统一到 Relay）
 		wsRouter := relayV1Router.Group("")

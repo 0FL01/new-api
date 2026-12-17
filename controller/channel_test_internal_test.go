@@ -23,6 +23,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestChannelTestStreamRequiresCodex(t *testing.T) {
+	codex := &model.Channel{Type: constant.ChannelTypeCodex}
+	openai := &model.Channel{Type: constant.ChannelTypeOpenAI}
+	assert.True(t, channelTestStream(codex, false))
+	assert.True(t, channelTestStream(codex, true))
+	assert.True(t, channelTestStream(openai, true))
+	assert.False(t, channelTestStream(openai, false))
+	assert.False(t, channelTestStream(nil, false))
+
+	request, ok := buildTestRequest("gpt-6-luna", string(constant.EndpointTypeOpenAIResponse), codex, channelTestStream(codex, false)).(*dto.OpenAIResponsesRequest)
+	require.True(t, ok)
+	require.NotNil(t, request.Stream)
+	assert.True(t, *request.Stream)
+}
+
 func TestGetChannelDefaultBaseURLsUsesBuiltInDefaults(t *testing.T) {
 	originalBaseURLs := constant.ChannelBaseURLs
 	constant.ChannelBaseURLs = append([]string(nil), originalBaseURLs...)

@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
@@ -21,6 +22,9 @@ import (
 
 func AlphaSearchHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
 	info.InitChannelMeta(c)
+	if indexOnly(c, info) && info.ChannelType != constant.ChannelTypeCodex {
+		return types.NewError(errors.New("index requires Codex"), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
+	}
 
 	switch info.ChannelType {
 	case constant.ChannelTypeSub2API,
@@ -71,7 +75,16 @@ func AlphaSearchHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError
 		return newAPIError
 	}
 
-	logger.LogDebug(c, "requestBody: %s", jsonData)
+	if indexOnly(c, info) {
+		// Alpha requires a nonempty protocol selector. Never send the generation routing name.
+		doc := ojson.NewDoc(jsonData)
+		if err := relaycommon.SetJSONMember(doc, "", "model", "codex_websearch"); err != nil {
+			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+		}
+		jsonData = doc.Bytes()
+	} else {
+		logger.LogDebug(c, "requestBody: %s", jsonData)
+	}
 	body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
@@ -110,6 +123,15 @@ func AlphaSearchHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError
 		return types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithSkipRetry())
 	}
 
+	if indexOnly(c, info) {
+		other := model.NewLogOther()
+		other.SetPublic("request_path", constant.LMIndexPath)
+		model.RecordConsumeLog(c, info.UserId, model.RecordConsumeLogParams{
+			TokenId: info.TokenId, TokenName: c.GetString("token_name"), ChannelId: info.ChannelId,
+			Group: info.UsingGroup, ModelName: "codex_websearch", Quota: 0, Other: other,
+		})
+		return nil
+	}
 	// Upstream alpha search returns no usage; bill one web_search_preview call.
 	info.SetBillableToolCount(dto.BuildInToolWebSearchPreview, 1)
 
